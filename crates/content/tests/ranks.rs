@@ -2743,3 +2743,91 @@ fn delete_refuses_a_folder_holding_a_lineage_hidden_entry() {
     );
     assert_eq!(s.head(&root).unwrap(), r.id);
 }
+
+#[test]
+fn me_reports_approval_scope_without_a_proposal_or_a_path() {
+    use mnemosyne_content::api::Operation;
+    let (_fx, s, root) = ranked_fixture();
+    let human = |id| identity("t1", id, ActorKind::Human);
+    let junior = human("junior-j");
+    let middle = human("middle-m");
+    let reviewer = human("reviewer");
+    let reader = human("reader");
+    let blind = human("blind");
+    let split = human("split");
+    let owner = human("owner");
+    let bot = identity("t1", "bot", ActorKind::Agent);
+    let mut policy = policy_with(&root, "t1", ranked_section());
+    policy.grants.extend([
+        grant(&junior, Permission::Approve, "handbook"),
+        grant(&reviewer, Permission::Approve, "handbook"),
+        grant(&reviewer, Permission::Read, "handbook/kitchen"),
+        grant(&reader, Permission::Read, "handbook"),
+        grant(&reader, Permission::Approve, "handbook/kitchen"),
+        grant(&blind, Permission::Approve, ""),
+        grant(&split, Permission::Read, "handbook2"),
+        grant(&split, Permission::Approve, "handbook"),
+        grant(&middle, Permission::Admin, "handbook"),
+        grant(&owner, Permission::Admin, ""),
+        grant(&bot, Permission::Read, ""),
+        grant(&bot, Permission::Approve, ""),
+    ]);
+    s.replace_policy(&root, policy, None).unwrap();
+    let can_approve = |who: &TrustedIdentity| {
+        let result = s.execute(who, v(2, Operation::Me)).result.unwrap();
+        let wire = serde_json::to_value(result).unwrap();
+        assert!(!wire.to_string().contains("handbook"));
+        wire["can_approve_anywhere"]
+            .as_bool()
+            .expect("me returns a boolean")
+    };
+    assert!(can_approve(&junior)); // rank reads, grant approves
+    assert!(can_approve(&reviewer));
+    assert!(can_approve(&reader));
+    assert!(can_approve(&owner)); // root administrator by grant alone
+    assert!(can_approve(&human("senior-s"))); // rank alone
+    assert!(!can_approve(&blind));
+    assert!(!can_approve(&split));
+    assert!(!can_approve(&middle)); // scoped admin is independent of approval
+    assert!(!can_approve(&bot));
+    s.replace_policy(&root, policy_with(&root, "t1", ranked_section()), None)
+        .unwrap();
+    assert!(!can_approve(&junior));
+}
+
+#[test]
+fn me_checks_the_current_visibility_at_the_grant_scope() {
+    let (_fx, s, root) = ranked_fixture();
+    s.edit(&root, "r0", vec![folder("restricted")], "seed", None, None)
+        .unwrap();
+    hide(&s, &root, "restricted", "senior");
+    let junior = identity("t1", "junior-j", ActorKind::Human);
+    let mut policy = policy_with(&root, "t1", ranked_section());
+    policy
+        .grants
+        .push(grant(&junior, Permission::Approve, "restricted/new.md"));
+    s.replace_policy(&root, policy.clone(), None).unwrap();
+    let can_approve = || s.me(&junior).unwrap().can_approve_anywhere;
+    assert!(!can_approve());
+    policy
+        .grants
+        .push(grant(&junior, Permission::Read, "restricted"));
+    s.replace_policy(&root, policy, None).unwrap();
+    assert!(can_approve());
+}
+
+#[test]
+fn me_accounts_for_explicit_visibility_after_the_root_floor_changes() {
+    let (_fx, s, root) = ranked_fixture();
+    s.edit(&root, "r0", vec![folder("shared")], "seed", None, None)
+        .unwrap();
+    hide(&s, &root, "shared", "senior");
+    let senior = identity("t1", "senior-s", ActorKind::Human);
+    let mut section = ranked_section();
+    section.root_seen_from = "administrator".into();
+    s.replace_policy(&root, policy_with(&root, "t1", section), None)
+        .unwrap();
+    assert_eq!(code(s.permissions(&senior, "")), "forbidden");
+    assert!(s.permissions(&senior, "shared").unwrap().can.approve);
+    assert!(s.me(&senior).unwrap().can_approve_anywhere);
+}

@@ -236,10 +236,14 @@ be committed (`import_conflict`). The base must be the head. See
 
 | Operation | Fields | Result |
 | --- | --- | --- |
-| `me` | none | `{actor_id, kind, role, roles, rungs, root_seen_from}` |
+| `me` | none | `{actor_id, kind, role, roles, rungs, root_seen_from, can_approve_anywhere}` |
 | `permissions` | `path` | `{path, seen_from, inherited_from, colour, colour_source, can}` |
 | `policy_get` | none | `{policy, digest}` for the caller's tenant |
 | `policy_set` | `policy`, `expected_digest` | `{initialized: true}` |
+
+`me.can_approve_anywhere` is true for a human with both Read and Approve on at least
+one common path. It works with no open proposals and returns no path or proposal.
+Each decision still checks the specific proposal, including all its paths and authorship.
 
 See [permissions.md](permissions.md).
 

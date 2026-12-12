@@ -2103,6 +2103,7 @@ impl Service {
                 roles: tp.roles.clone(),
                 rungs: tp.rungs.clone(),
                 root_seen_from: tp.root_seen_from.clone(),
+                can_approve_anywhere: ranks::can_approve_anywhere(s, who),
             })
         })
     }

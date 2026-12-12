@@ -136,6 +136,9 @@ pub struct MeResult {
     pub roles: Vec<String>,
     pub rungs: Rungs,
     pub root_seen_from: String,
+    /// Read and Approve overlap somewhere, independent of pending proposals.
+    #[serde(default)]
+    pub can_approve_anywhere: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Can {
@@ -192,6 +195,30 @@ pub(crate) fn as_absent(files: &BTreeMap<String, Entry>, path: &str) -> BTreeMap
         .filter(|(p, _)| *p != path && !p.starts_with(&prefix))
         .map(|(p, e)| (p.clone(), e.clone()))
         .collect()
+}
+
+/// A permission can change at the root, a grant boundary, or an explicit visibility
+/// boundary (including after a ladder change). A grant can cover a future file.
+/// Use the same two checks as `deciders` and keep all candidate paths in the engine.
+pub(crate) fn can_approve_anywhere(s: &State, who: &TrustedIdentity) -> bool {
+    if who.kind != ActorKind::Human || crate::read_tenant(s, who).is_err() {
+        return false;
+    }
+    let files = head_files(s, &who.tenant_id);
+    let accepts = |path: &str| {
+        check_at(s, who, Permission::Approve, path, &files).is_ok()
+            && check_at(s, who, Permission::Read, path, &files).is_ok()
+    };
+    accepts("")
+        || s.policy.grants.iter().any(|g| {
+            g.tenant_id == who.tenant_id
+                && g.actor_id == who.actor_id
+                && matches!(g.permission, Permission::Read | Permission::Approve)
+                && accepts(&g.scope)
+        })
+        || files
+            .iter()
+            .any(|(path, entry)| entry.meta.seen_from.is_some() && accepts(path))
 }
 
 /// Who may answer a proposal touching `paths`: exactly the candidates `decide` would
