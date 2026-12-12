@@ -8,6 +8,10 @@ use std::{io::Read, path::PathBuf};
 
 pub fn run(args: &[String]) -> Option<i32> {
     let command = args.first()?.as_str();
+    #[cfg(unix)]
+    if command == "content-health" {
+        return Some(health(&args[1..]));
+    }
     if !matches!(
         command,
         "content"
@@ -33,6 +37,23 @@ pub fn run(args: &[String]) -> Option<i32> {
     }
     Some(status)
 }
+
+#[cfg(unix)]
+fn health(args: &[String]) -> i32 {
+    let [option, socket] = args else { return 1 };
+    if option != "--socket" || socket.is_empty() {
+        return 1;
+    }
+    // A full listen backlog can stall even connect(). main exits the process on
+    // return, so a stalled worker cannot outlive this one-shot command.
+    let path = PathBuf::from(socket);
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(mnemosyne_content::transport::check_health(&path).is_ok());
+    });
+    i32::from(receive.recv_timeout(std::time::Duration::from_secs(2)) != Ok(true))
+}
+
 fn invalid(message: &str) -> ContentError {
     ContentError::new("invalid_request", message)
 }

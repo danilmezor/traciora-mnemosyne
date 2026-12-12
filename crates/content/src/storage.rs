@@ -243,7 +243,29 @@ pub(crate) fn manifest(c: &Connection, tenant: &str, id: &str) -> Result<Value> 
     }
     Ok(Value::Object(files))
 }
-fn load(root: &Path, c: &Connection, scope: &Scope<'_>) -> Result<State> {
+/// Read only initialized publication metadata. Never open through transaction(),
+/// which may create a database, migrate a store or create a lock file.
+#[cfg(unix)]
+pub(crate) fn check_ready(root: &Path) -> Result<()> {
+    // A restored snapshot may not have an authority.lock until its first
+    // regular request. A read transaction gives us one consistent snapshot.
+    let mut c = Connection::open_with_flags(
+        root.join("authority.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(io)?;
+    c.busy_timeout(std::time::Duration::ZERO).map_err(io)?;
+    c.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
+        .map_err(io)?;
+    let snapshot = c.transaction().map_err(io)?;
+    let header = load_header(root, &snapshot)?;
+    if !header.initialized || !has_table(&snapshot, "tenants")? {
+        return Err(err("not_initialized"));
+    }
+    Ok(())
+}
+
+fn load_header(root: &Path, c: &Connection) -> Result<State> {
     let version: Option<String> = c
         .query_row("SELECT value FROM meta WHERE key='version'", [], |r| {
             r.get(0)
@@ -271,13 +293,17 @@ fn load(root: &Path, c: &Connection, scope: &Scope<'_>) -> Result<State> {
             r.get(0)
         })
         .map_err(io)?;
-    let mut state = State {
+    Ok(State {
         version,
         policy: decode(root, &policy, true)?,
         initialized: initialized == "true",
         tenants: BTreeMap::new(),
         replays: BTreeMap::new(),
-    };
+    })
+}
+
+fn load(root: &Path, c: &Connection, scope: &Scope<'_>) -> Result<State> {
+    let mut state = load_header(root, c)?;
     let mut tq = c
         .prepare("SELECT id,sequence,head FROM tenants WHERE (?1 IS NULL OR id=?1)")
         .map_err(io)?;

@@ -4,7 +4,8 @@ Operator commands act on the store directly. They are not part of the tenant API
 because they see every tenant. Run them as the OS user that owns the store, and keep
 the store, backups and credential files in private directories.
 
-Every command prints one JSON response, like the API: `{"version":2,"result":…}` or
+Except for the silent health check, commands return one JSON response of the form
+`{"version":2,"result":…}` or
 `{"version":2,"error":{"code","message"}}`, with exit status 0 or 1.
 
 ## Setup commands
@@ -14,6 +15,7 @@ Every command prints one JSON response, like the API: `{"version":2,"result":…
 | `content-init --store DIR --policy FILE` | create the store and its first policy (once) |
 | `content-grant --store DIR --tenant T --actor A --permission P --scope S [--while-serving true]` | add one grant |
 | `content-serve --store DIR --credentials FILE --socket PATH` | run the local service |
+| `content-health --socket PATH` | check the running service and its store within two seconds |
 | `content --socket PATH` or `content --store DIR --credentials FILE` | send one request from stdin |
 
 `content-grant` answers `{tenant_id, actor_id, permission, scope, added,
@@ -27,6 +29,14 @@ tenant's approved, unapplied proposals to `pending`. An uninitialised store is
 `store_in_use`. The lock is released when the process dies. The socket's parent
 directory must exist with mode `0700`, and the socket path must not exist. After a
 crash, check and remove a stale socket file before restarting.
+
+`content-health` uses a fixed control message on the private Unix socket and
+prints nothing. Exit status 0 means the serving process parsed its credential
+file and read the initialized SQLite metadata and policy. It opens the database
+in a read-only transaction. A busy store, a missing or invalid file, a
+stale socket or a late or unexpected reply gives exit status 1. The check needs
+no actor token and returns no tenant information. Use backup validation for a
+full content and blob integrity check.
 
 ## Policy administration
 
