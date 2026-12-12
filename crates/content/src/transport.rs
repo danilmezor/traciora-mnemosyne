@@ -122,6 +122,22 @@ pub fn call(socket: &Path, token: String, request: Request) -> Result<Response, 
     serde_json::from_slice(&bytes).map_err(|_| transport_error())
 }
 
+// An exact control frame on the private socket. It cannot contain an operation,
+// identity or credential. The response carries only one bit of state.
+const HEALTH: &[u8] = b"content-health";
+const READY: &[u8] = b"ready";
+
+/// Ask the serving process to verify its inputs. The CLI also bounds connect()
+/// and the entire exchange from outside this blocking call.
+pub fn check_health(socket: &Path) -> Result<(), ContentError> {
+    let mut stream = UnixStream::connect(socket).map_err(|_| transport_error())?;
+    write_frame(&mut stream, HEALTH, HEALTH.len())?;
+    if read_frame(&mut stream, READY.len(), IO_TIMEOUT)? != READY {
+        return Err(transport_error());
+    }
+    Ok(())
+}
+
 pub struct Server {
     listener: UnixListener,
     path: PathBuf,
@@ -204,6 +220,13 @@ impl Server {
                         break;
                     }
                 };
+                if body == HEALTH {
+                    let ready = credentials(&self.credentials).is_ok()
+                        && crate::storage::check_ready(&self.service.root).is_ok();
+                    let reply = if ready { READY } else { b"error" };
+                    let _ = write_frame(&mut stream, reply, READY.len());
+                    break;
+                }
                 let response = (|| {
                     let envelope: Envelope = serde_json::from_slice(&body).map_err(|_| {
                         ContentError::new("invalid_request", "Invalid transport JSON")

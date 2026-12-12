@@ -517,3 +517,98 @@ fn content_grant_bad_options() {
     assert!(ok, "{json}");
     assert_eq!(json["result"]["added"], true);
 }
+
+#[cfg(unix)]
+fn healthy(socket: &std::path::Path) -> bool {
+    let result = Command::new(env!("CARGO_BIN_EXE_mnemosyne"))
+        .arg("content-health")
+        .arg("--socket")
+        .arg(socket)
+        .env_clear()
+        .env("HOME", socket.parent().unwrap())
+        .env("MNEMOSYNE_CONTENT_TOKEN", "unused-test-token")
+        .output()
+        .unwrap();
+    assert!(result.stdout.is_empty() && result.stderr.is_empty());
+    result.status.success()
+}
+
+#[cfg(unix)]
+#[test]
+fn content_health_needs_the_serving_process_and_its_readable_store() {
+    use std::fs;
+    let f = GrantFixture::new(true);
+    let socket = f.root.join("health.sock");
+    let database = f.store.join("authority.sqlite3");
+    let original = fs::read(&database).unwrap();
+    let credentials = br#"{"credentials":[]}"#;
+    fs::write(&f.credentials, credentials).unwrap();
+    let mut server = f.serve("health.sock");
+    let checks = std::panic::catch_unwind(|| {
+        assert!(healthy(&socket));
+        assert_eq!(fs::read(&database).unwrap(), original);
+        assert_eq!(fs::read(&f.credentials).unwrap(), credentials);
+        fs::remove_file(&database).unwrap();
+        assert!(!healthy(&socket));
+        assert!(!database.exists());
+        fs::write(&database, b"corrupt-test-store").unwrap();
+        assert!(!healthy(&socket));
+        assert_eq!(fs::read(&database).unwrap(), b"corrupt-test-store");
+        fs::write(&database, original).unwrap();
+        fs::write(&f.credentials, b"invalid-test-file").unwrap();
+        assert!(!healthy(&socket));
+        fs::write(&f.credentials, credentials).unwrap();
+        assert!(healthy(&socket));
+    });
+    server.kill().unwrap();
+    server.wait().unwrap();
+    checks.unwrap();
+    assert!(socket.exists());
+    assert!(!healthy(&socket));
+}
+
+#[cfg(unix)]
+#[test]
+fn content_health_requires_the_exact_reply_before_the_deadline() {
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+    let f = GrantFixture::new(false);
+    let socket = f.root.join("idle.sock");
+    let _idle = UnixListener::bind(&socket).unwrap();
+    let started = Instant::now();
+    assert!(!healthy(&socket));
+    assert!(started.elapsed() < Duration::from_secs(4));
+
+    let bad = f.root.join("wrong.sock");
+    let peer = UnixListener::bind(&bad).unwrap();
+    let thread = std::thread::spawn(move || {
+        use std::io::Read;
+        let (mut stream, _) = peer.accept().unwrap();
+        let mut len = [0; 4];
+        stream.read_exact(&mut len).unwrap();
+        let mut request = [0; 14];
+        assert_eq!(u32::from_be_bytes(len) as usize, request.len());
+        stream.read_exact(&mut request).unwrap();
+        assert_eq!(&request, b"content-health");
+        stream.write_all(b"\x00\x00\x00\x05wrong").unwrap();
+    });
+    assert!(!healthy(&bad));
+    thread.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn content_health_accepts_a_fresh_restore_without_creating_files() {
+    use mnemosyne_content::backup::{create, restore};
+    let mut f = GrantFixture::new(true);
+    let snapshot = f.root.join("backup");
+    create(&f.store, &snapshot).unwrap();
+    f.store = f.root.join("restored");
+    restore(&snapshot, &f.store).unwrap();
+    let mut server = f.serve("restored.sock");
+    let ready = healthy(&f.root.join("restored.sock"));
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(ready);
+    assert!(!f.store.join("authority.lock").exists());
+}
