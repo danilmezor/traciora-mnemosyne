@@ -11,6 +11,7 @@ use std::{
     io::{Read, Write},
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
+        io::AsRawFd,
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -24,6 +25,8 @@ use std::{
 pub const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+// How long an idle server waits for a client before it looks at the stop flag.
+const IDLE_WAIT: Duration = Duration::from_millis(20);
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -138,6 +141,27 @@ pub fn check_health(socket: &Path) -> Result<(), ContentError> {
     Ok(())
 }
 
+/// Return when a client is waiting or the timeout ends. A signal does not
+/// restart the wait, so the stop flag it sets is read on time.
+fn wait_for_client(listener: &UnixListener, timeout: Duration) -> std::io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut ready = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if unsafe { libc::poll(&mut ready, 1, remaining.as_millis() as libc::c_int) } >= 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 pub struct Server {
     listener: UnixListener,
     path: PathBuf,
@@ -188,11 +212,14 @@ impl Server {
         Ok(server)
     }
     pub fn run(&self, stop: Arc<AtomicBool>) -> Result<(), ContentError> {
+        self.serve(&stop, IDLE_WAIT)
+    }
+    fn serve(&self, stop: &AtomicBool, idle_wait: Duration) -> Result<(), ContentError> {
         while !stop.load(Ordering::SeqCst) {
             let (mut stream, _) = match self.listener.accept() {
                 Ok(v) => v,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(20));
+                    wait_for_client(&self.listener, idle_wait).map_err(|_| transport_error())?;
                     continue;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -256,5 +283,95 @@ impl Drop for Server {
         if fs::symlink_metadata(&self.path).is_ok_and(|m| m.ino() == self.inode) {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread};
+
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    struct Running {
+        root: PathBuf,
+        socket: PathBuf,
+        stop: Arc<AtomicBool>,
+        ended: mpsc::Receiver<Result<(), ContentError>>,
+    }
+    impl Running {
+        fn start(name: &str, idle_wait: Duration) -> Self {
+            let root = std::env::temp_dir().join(format!("mcw-{}-{name}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            let (store, socket) = (root.join("store"), root.join("s"));
+            let credentials = root.join("credentials.json");
+            fs::write(&credentials, r#"{"credentials":[]}"#).unwrap();
+            Service::open(&store).unwrap();
+            let lock = crate::grant::ServeLock::acquire(&store).unwrap();
+            let server = Server::bind(&store, &credentials, &socket, lock).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let (send, ended) = mpsc::channel();
+            let server_stop = stop.clone();
+            thread::spawn(move || {
+                let result = server.serve(&server_stop, idle_wait);
+                drop(server);
+                let _ = send.send(result);
+            });
+            Self {
+                root,
+                socket,
+                stop,
+                ended,
+            }
+        }
+        /// Any reply proves that the server took the connection.
+        fn answers(&self) -> bool {
+            let mut stream = UnixStream::connect(&self.socket).unwrap();
+            write_frame(&mut stream, HEALTH, HEALTH.len()).unwrap();
+            read_frame(&mut stream, READY.len(), PATIENCE).is_ok()
+        }
+        fn stops(&self) {
+            self.stop.store(true, Ordering::SeqCst);
+            self.ended.recv_timeout(PATIENCE).unwrap().unwrap();
+            assert!(!self.socket.exists());
+        }
+    }
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    // The idle wait is far longer than the client's patience, so only a server
+    // that wakes for the connection itself can answer.
+    #[test]
+    fn a_client_ends_the_idle_wait() {
+        let server = Running::start("wake", Duration::from_secs(600));
+        thread::sleep(Duration::from_millis(200));
+        assert!(server.answers());
+        thread::sleep(Duration::from_millis(200));
+        assert!(server.answers());
+        server.stop.store(true, Ordering::SeqCst);
+        drop(UnixStream::connect(&server.socket));
+        server.stops();
+    }
+
+    #[test]
+    fn an_idle_server_stops_without_a_client() {
+        let server = Running::start("stop", IDLE_WAIT);
+        thread::sleep(Duration::from_millis(200));
+        server.stops();
+    }
+
+    #[test]
+    fn a_silent_client_gives_way_to_the_next_one() {
+        let server = Running::start("silent", IDLE_WAIT);
+        let mut silent = UnixStream::connect(&server.socket).unwrap();
+        assert!(server.answers());
+        let reply = read_frame(&mut silent, 4096, PATIENCE).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["error"]["code"], "transport_error");
+        server.stops();
     }
 }
